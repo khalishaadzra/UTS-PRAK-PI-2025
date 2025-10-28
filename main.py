@@ -8,204 +8,187 @@ from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from whoosh import index
 from whoosh.fields import Schema, TEXT, ID
+import pickle
+import nltk
+from nltk.tokenize import word_tokenize
+from nltk.corpus import stopwords
+from Sastrawi.Stemmer.StemmerFactory import StemmerFactory
 
-# -------------------
-# CONFIG / STOPWORDS
-# -------------------
-# Daftar stopword Bahasa Indonesia minimal (tambahan bisa kamu perluas)
-INDO_STOPWORDS = {
-    "yang","dan","di","ke","dari","pada","ini","itu","dengan","untuk","adalah",
-    "atau","sebagai","sebuah","saja","harus","telah","karena","dalam","oleh",
-    "kami","kamu","saya","dia","mereka","para","juga","lagi","tidak","ada",
-    "itu","pada","pula","sehingga","agar","supaya","namun","tetapi","lebih",
-    "sampai","sebagai","saat","ketika","baik","dari","ke","percuma","nya","kah",
-    "lah","pun","amat","begitu","adalah","denganlah","adanya","antara","lebihnya"
-}
+# ----------------------------
+# NLTK Setup (jalankan sekali)
+# ----------------------------
+nltk.download('punkt', quiet=True)
+nltk.download('stopwords', quiet=True)
 
-# suffix list sederhana untuk rule-based stemming (opsional)
-SUFFIXES = ["lah","kah","nya","ku","mu","i","kan","an"]
+# Stopword gabungan ID + EN
+stop_words = set(stopwords.words('indonesian') + stopwords.words('english'))
 
-# -------------------
+# Inisialisasi stemmer Sastrawi
+factory = StemmerFactory()
+stemmer = factory.create_stemmer()
+
+# Folder artefak untuk vectorizer & doc_vectors
+ARTIFACT_FOLDER = "artifacts"
+if not os.path.exists(ARTIFACT_FOLDER):
+    os.mkdir(ARTIFACT_FOLDER)
+
+VECTORIZER_PATH = os.path.join(ARTIFACT_FOLDER, "vectorizer.pkl")
+DOCVECTORS_PATH = os.path.join(ARTIFACT_FOLDER, "doc_vectors.pkl")
+INDEX_DIR = "indexdir"
+
+# ----------------------------
 # TEXT PREPROCESSING
-# -------------------
-def normalize_whitespace(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
-
-def simple_stem(word: str) -> str:
-    """
-    Very simple rule-based stemmer for Indonesian:
-    iteratively strip common suffixes once.
-    (Ini bukan pengganti Sastrawi tapi membantu sedikit.)
-    """
-    original = word
-    changed = True
-    # Batasi iterasi agar tidak merusak kata pendek
-    iter_count = 0
-    while changed and iter_count < 2:
-        changed = False
-        for suf in SUFFIXES:
-            if len(word) - len(suf) >= 3 and word.endswith(suf):
-                word = word[: -len(suf)]
-                changed = True
-                break
-        iter_count += 1
-    # safety: jika jadi kosong, kembalikan asli
-    return word if word else original
-
-def preprocess(text: str, do_stemming: bool = True) -> str:
-    """
-    Preprocessing pipeline:
-    - case folding
-    - remove punctuation & digits
-    - tokenization via regex (alphabets only)
-    - stopword removal (INDO_STOPWORDS)
-    - optional simple stemming
-    - normalize whitespace
-    """
-    if text is None:
+# ----------------------------
+def preprocess(text):
+    if not isinstance(text, str):
         return ""
-
-    # 1) lowercase
     text = text.lower()
+    text = re.sub(r"\d+", "", text)
+    text = text.translate(str.maketrans("", "", string.punctuation))
+    tokens = word_tokenize(text)
+    tokens = [stemmer.stem(word) for word in tokens if word not in stop_words and len(word) > 2]
+    return " ".join(tokens)
 
-    # 2) replace punctuation with space (keamanan), remove digits
-    # keep Indonesian letters (a-z), but remove digits and punctuation
-    text = re.sub(r"[\d]", " ", text)
-    text = text.translate(str.maketrans(string.punctuation, " " * len(string.punctuation)))
+# ----------------------------
+# LOAD & INDEX DATASET
+# ----------------------------
+def load_and_index(dataset_path="dataset"):
+    print("\n[INFO] Memuat dan mengindeks dataset...")
 
-    # 3) tokenization: ambil hanya kata alfabet (menghilangkan token dengan angka atau simbol)
-    tokens = re.findall(r"\b[a-z]+\b", text)
-
-    # 4) stopword removal
-    tokens = [t for t in tokens if t not in INDO_STOPWORDS]
-
-    # 5) optional simple stemming
-    if do_stemming:
-        tokens = [simple_stem(t) for t in tokens]
-
-    # 6) normalize whitespace & return string
-    return normalize_whitespace(" ".join(tokens))
-
-# -------------------
-# LOAD & INDEX DATA
-# -------------------
-def load_and_index(dataset_path="dataset", indexdir="indexdir", do_stemming=True):
-    print("\n[INFO] Loading CSV files from:", dataset_path)
     all_docs = []
-    filenames = [f for f in os.listdir(dataset_path) if f.endswith(".csv")]
-    if not filenames:
-        print("[ERROR] Tidak ditemukan file CSV di folder dataset/")
-        return None
-
-    for file in filenames:
-        path = os.path.join(dataset_path, file)
-        try:
-            df = pd.read_csv(path)
-        except Exception as e:
-            print(f"[WARN] Gagal baca {file}: {e}")
-            continue
-        # pastikan kolom judul & konten ada (case-insensitive)
-        cols = {c.lower(): c for c in df.columns}
-        if 'judul' not in cols or 'konten' not in cols:
-            print(f"[WARN] File {file} tidak memiliki kolom 'judul' dan 'konten'. Lewati.")
-            continue
-
-        for _, row in df.iterrows():
-            judul = str(row[cols['judul']]) if not pd.isna(row[cols['judul']]) else ""
-            konten_raw = str(row[cols['konten']]) if not pd.isna(row[cols['konten']]) else ""
-            konten_pp = preprocess(konten_raw, do_stemming=do_stemming)
-            # skip jika kosong setelah preprocess
-            if not konten_pp.strip():
+    for file in os.listdir(dataset_path):
+        if file.endswith(".csv"):
+            path = os.path.join(dataset_path, file)
+            try:
+                df = pd.read_csv(path)
+            except Exception as e:
+                print(f"[WARN] Gagal membaca {file}: {e}")
                 continue
-            all_docs.append({
-                "judul": judul,
-                "konten_raw": konten_raw,
-                "konten_pp": konten_pp
-            })
+
+            if 'judul' not in df.columns or 'konten' not in df.columns:
+                print(f"[SKIP] File {file} tidak memiliki kolom 'judul' dan 'konten'.")
+                continue
+
+            for _, row in df.iterrows():
+                if pd.isna(row['judul']) or pd.isna(row['konten']):
+                    continue
+                clean_text = preprocess(str(row['konten']))
+                all_docs.append({
+                    "judul": str(row['judul']),
+                    "konten": clean_text,
+                    "sumber": file.replace(".csv", "")
+                })
 
     if not all_docs:
-        print("[ERROR] Tidak ada dokumen valid untuk diindeks.")
-        return None
+        print("[ERROR] Tidak ada dokumen valid ditemukan.")
+        return None, None, None, None
 
-    # whoosh index (store preprocessed content for searching if needed)
-    if not os.path.exists(indexdir):
-        os.makedirs(indexdir)
-    schema = Schema(title=TEXT(stored=True), content=TEXT(stored=True), path=ID(stored=True))
-    if not index.exists_in(indexdir):
-        ix = index.create_in(indexdir, schema)
+    # ----------------------------
+    # Whoosh index
+    # ----------------------------
+    if not os.path.exists(INDEX_DIR):
+        os.mkdir(INDEX_DIR)
+
+    schema = Schema(title=TEXT(stored=True), content=TEXT(stored=True), source=TEXT(stored=True), path=ID(stored=True))
+    if not index.exists_in(INDEX_DIR):
+        ix = index.create_in(INDEX_DIR, schema)
     else:
-        ix = index.open_dir(indexdir)
+        ix = index.open_dir(INDEX_DIR)
 
     writer = ix.writer()
-    for i, d in enumerate(all_docs):
-        # simpan konten yang sudah dipreproses ke field content
-        writer.add_document(title=d["judul"], content=d["konten_pp"], path=str(i))
+    for i, doc in enumerate(all_docs):
+        writer.add_document(title=doc["judul"], content=doc["konten"], source=doc["sumber"], path=str(i))
     writer.commit()
 
-    print(f"[INFO] Terindeks {len(all_docs)} dokumen ke '{indexdir}'.")
-
-    # Build CountVectorizer and precompute doc vectors (untuk cepat saat query)
+    # ----------------------------
+    # Vectorizer & doc_vectors
+    # ----------------------------
     vectorizer = CountVectorizer()
-    contents_pp = [d["konten_pp"] for d in all_docs]
-    doc_vectors = vectorizer.fit_transform(contents_pp)
+    contents = [d["konten"] for d in all_docs]
+    doc_vectors = vectorizer.fit_transform(contents)
 
-    # Return necessary artifacts
-    return {
-        "whoosh_index": ix,
-        "vectorizer": vectorizer,
-        "doc_vectors": doc_vectors,
-        "titles": [d["judul"] for d in all_docs],
-        "raw_contents": [d["konten_raw"] for d in all_docs]
-    }
+    # Simpan ke disk supaya bisa load ulang
+    with open(VECTORIZER_PATH, "wb") as f:
+        pickle.dump(vectorizer, f)
+    with open(DOCVECTORS_PATH, "wb") as f:
+        pickle.dump(doc_vectors, f)
 
-# -------------------
-# SEARCH
-# -------------------
-def search_query(artifacts):
-    if artifacts is None:
+    print(f"[INFO] {len(all_docs)} dokumen berhasil diindeks dan disimpan.")
+    return ix, [d["judul"] for d in all_docs], contents, [d["sumber"] for d in all_docs]
+
+# ----------------------------
+# LOAD ARTEFAK (VECTOR & DOC VECTORS)
+# ----------------------------
+def load_artifacts():
+    try:
+        with open(VECTORIZER_PATH, "rb") as f:
+            vectorizer = pickle.load(f)
+        with open(DOCVECTORS_PATH, "rb") as f:
+            doc_vectors = pickle.load(f)
+        if not index.exists_in(INDEX_DIR):
+            print("[WARN] Whoosh index tidak ditemukan. Jalankan menu [1] dulu.")
+            return None, None, None, None, None
+        ix = index.open_dir(INDEX_DIR)
+        return ix, vectorizer, doc_vectors
+    except Exception as e:
+        print(f"[WARN] Gagal load artefak: {e}")
+        return None, None, None, None, None
+
+# ----------------------------
+# SEARCH QUERY
+# ----------------------------
+def search_query(ix, vectorizer, doc_vectors, titles, sources):
+    if ix is None or vectorizer is None or doc_vectors is None:
         print("[ERROR] Dataset belum dimuat. Pilih menu [1] dulu.")
         return
 
-    query_text = input("\nMasukkan query pencarian: ").strip()
-    if not query_text:
-        print("[INFO] Query kosong.")
+    query_text = input("\nMasukkan query pencarian: ")
+    if not query_text.strip():
+        print("[INFO] Query tidak boleh kosong.")
         return
 
-    # preprocess query sama seperti dokumen (penting agar vektor sesuai)
-    query_pp = preprocess(query_text, do_stemming=True)
-
-    # transform dan hitung cosine similarity
-    q_vec = artifacts["vectorizer"].transform([query_pp])
-    scores = cosine_similarity(q_vec, artifacts["doc_vectors"])[0]
-    ranked_idx = scores.argsort()[::-1][:5]  # tetap 5 teratas sesuai instruksi
+    query_clean = preprocess(query_text)
+    query_vector = vectorizer.transform([query_clean])
+    scores = cosine_similarity(query_vector, doc_vectors)[0]
+    ranked_indices = scores.argsort()[::-1][:5]
 
     print(f"\nHasil Pencarian untuk: \"{query_text}\"")
     print("====================================")
-    for rank, idx in enumerate(ranked_idx, start=1):
-        print(f"{rank}. Judul : {artifacts['titles'][idx]}")
-        print(f"   Skor  : {scores[idx]:.4f}")
-        # (opsional) tampilkan snippet dari raw content
-        snippet = artifacts["raw_contents"][idx][:300].replace("\n", " ").strip()
-        print(f"   Snippet: {snippet}...")
+    for rank, idx in enumerate(ranked_indices, start=1):
+        print(f"{rank}. Judul  : {titles[idx]}")
+        print(f"   Sumber : {sources[idx]}")
+        print(f"   Skor   : {scores[idx]:.4f}")
         print("------------------------------------")
 
-# -------------------
+# ----------------------------
 # MAIN CLI
-# -------------------
+# ----------------------------
 def main():
-    artifacts = None
+    ix = None
+    vectorizer = None
+    doc_vectors = None
+    titles = None
+    sources = None
+
     while True:
         print("\n=== INFORMATION RETRIEVAL SYSTEM ===")
         print("[1] Load & Index Dataset")
         print("[2] Search Query")
         print("[3] Exit")
         print("====================================")
-        choice = input("Pilih menu (1/2/3): ").strip()
+
+        choice = input("Pilih menu (1/2/3): ")
+
         if choice == "1":
-            # load dengan stemming sederhana; ubah do_stemming=False kalau mau non-stem
-            artifacts = load_and_index(dataset_path="dataset", indexdir="indexdir", do_stemming=True)
+            ix, titles, contents, sources = load_and_index()
+            if ix is not None:
+                # juga simpan artefak vectorizer & doc_vectors sudah dilakukan di load_and_index
+                vectorizer, doc_vectors = load_artifacts()[1:3]
         elif choice == "2":
-            search_query(artifacts)
+            if vectorizer is None or doc_vectors is None:
+                ix, vectorizer, doc_vectors = load_artifacts()[0:3]
+            if ix is not None:
+                search_query(ix, vectorizer, doc_vectors, titles, sources)
         elif choice == "3":
             print("Terima kasih! Keluar dari sistem...")
             break
