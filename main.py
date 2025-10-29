@@ -3,6 +3,7 @@
 import os
 import re
 import string
+import shutil
 import pandas as pd
 from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -13,21 +14,18 @@ import nltk
 from nltk.tokenize import word_tokenize
 from nltk.corpus import stopwords
 from Sastrawi.Stemmer.StemmerFactory import StemmerFactory
+from tqdm import tqdm  
 
 # ----------------------------
-# NLTK Setup (jalankan sekali)
+# NLTK Setup
 # ----------------------------
 nltk.download('punkt', quiet=True)
 nltk.download('stopwords', quiet=True)
-
-# Stopword gabungan ID + EN
 stop_words = set(stopwords.words('indonesian') + stopwords.words('english'))
-
-# Inisialisasi stemmer Sastrawi
 factory = StemmerFactory()
 stemmer = factory.create_stemmer()
 
-# Folder artefak untuk vectorizer & doc_vectors
+# Folder artefak
 ARTIFACT_FOLDER = "artifacts"
 if not os.path.exists(ARTIFACT_FOLDER):
     os.mkdir(ARTIFACT_FOLDER)
@@ -53,86 +51,90 @@ def preprocess(text):
 # LOAD & INDEX DATASET
 # ----------------------------
 def load_and_index(dataset_path="dataset"):
-    print("\n[INFO] Memuat dan mengindeks dataset...")
+    print("\n[INFO] Memuat dan mengindeks dataset baru...")
+
+    # Hapus artefak lama agar tidak bentrok
+    if os.path.exists(ARTIFACT_FOLDER):
+        for f in os.listdir(ARTIFACT_FOLDER):
+            os.remove(os.path.join(ARTIFACT_FOLDER, f))
+    if os.path.exists(INDEX_DIR):
+        shutil.rmtree(INDEX_DIR)
 
     all_docs = []
-    for file in os.listdir(dataset_path):
-        if file.endswith(".csv"):
-            path = os.path.join(dataset_path, file)
-            try:
-                df = pd.read_csv(path)
-            except Exception as e:
-                print(f"[WARN] Gagal membaca {file}: {e}")
-                continue
+    dataset_files = [f for f in os.listdir(dataset_path) if f.endswith(".csv")]
 
-            if 'judul' not in df.columns or 'konten' not in df.columns:
-                print(f"[SKIP] File {file} tidak memiliki kolom 'judul' dan 'konten'.")
-                continue
+    for file in tqdm(dataset_files, desc="[STEP 1/3] Membaca file dataset", unit="file"):
+        path = os.path.join(dataset_path, file)
+        try:
+            df = pd.read_csv(path)
+        except Exception as e:
+            print(f"[WARN] Gagal membaca {file}: {e}")
+            continue
 
-            for _, row in df.iterrows():
-                if pd.isna(row['judul']) or pd.isna(row['konten']):
-                    continue
-                clean_text = preprocess(str(row['konten']))
-                all_docs.append({
-                    "judul": str(row['judul']),
-                    "konten": clean_text,
-                    "sumber": file.replace(".csv", "")
-                })
+        if 'judul' not in df.columns or 'konten' not in df.columns:
+            print(f"[SKIP] File {file} tidak memiliki kolom 'judul' dan 'konten'.")
+            continue
+
+        for _, row in tqdm(df.iterrows(), total=len(df), desc=f"  └─ Memproses {file}", unit="dok"):
+            if pd.isna(row['judul']) or pd.isna(row['konten']):
+                continue
+            clean_text = preprocess(str(row['konten']))
+            all_docs.append({
+                "judul": str(row['judul']),
+                "konten": clean_text,
+                "sumber": file.replace(".csv", "")
+            })
 
     if not all_docs:
         print("[ERROR] Tidak ada dokumen valid ditemukan.")
         return None, None, None, None
 
     # ----------------------------
-    # Whoosh index
+    # Buat Whoosh index baru
     # ----------------------------
-    if not os.path.exists(INDEX_DIR):
-        os.mkdir(INDEX_DIR)
-
+    os.mkdir(INDEX_DIR)
     schema = Schema(title=TEXT(stored=True), content=TEXT(stored=True), source=TEXT(stored=True), path=ID(stored=True))
-    if not index.exists_in(INDEX_DIR):
-        ix = index.create_in(INDEX_DIR, schema)
-    else:
-        ix = index.open_dir(INDEX_DIR)
+    ix = index.create_in(INDEX_DIR, schema)
 
     writer = ix.writer()
-    for i, doc in enumerate(all_docs):
+    for i, doc in tqdm(enumerate(all_docs), total=len(all_docs), desc="[STEP 2/3] Membuat indeks Whoosh", unit="dok"):
         writer.add_document(title=doc["judul"], content=doc["konten"], source=doc["sumber"], path=str(i))
     writer.commit()
 
     # ----------------------------
-    # Vectorizer & doc_vectors
+    # Simpan vectorizer & doc_vectors
     # ----------------------------
+    print("\n[STEP 3/3] Membuat dan menyimpan vektor dokumen...")
     vectorizer = CountVectorizer()
     contents = [d["konten"] for d in all_docs]
     doc_vectors = vectorizer.fit_transform(contents)
 
-    # Simpan ke disk supaya bisa load ulang
     with open(VECTORIZER_PATH, "wb") as f:
         pickle.dump(vectorizer, f)
     with open(DOCVECTORS_PATH, "wb") as f:
         pickle.dump(doc_vectors, f)
 
-    print(f"[INFO] {len(all_docs)} dokumen berhasil diindeks dan disimpan.")
+    print(f"\n[INFO] {len(all_docs)} dokumen berhasil diindeks dan disimpan.")
+    print("[STATUS] Sistem siap digunakan untuk pencarian.")
     return ix, [d["judul"] for d in all_docs], contents, [d["sumber"] for d in all_docs]
 
 # ----------------------------
-# LOAD ARTEFAK (VECTOR & DOC VECTORS)
+# LOAD ARTEFAK
 # ----------------------------
 def load_artifacts():
     try:
+        if not os.path.exists(VECTORIZER_PATH) or not os.path.exists(DOCVECTORS_PATH):
+            print("[WARN] Artefak vectorizer belum tersedia.")
+            return None, None, None
         with open(VECTORIZER_PATH, "rb") as f:
             vectorizer = pickle.load(f)
         with open(DOCVECTORS_PATH, "rb") as f:
             doc_vectors = pickle.load(f)
-        if not index.exists_in(INDEX_DIR):
-            print("[WARN] Whoosh index tidak ditemukan. Jalankan menu [1] dulu.")
-            return None, None, None, None, None
         ix = index.open_dir(INDEX_DIR)
         return ix, vectorizer, doc_vectors
     except Exception as e:
         print(f"[WARN] Gagal load artefak: {e}")
-        return None, None, None, None, None
+        return None, None, None
 
 # ----------------------------
 # SEARCH QUERY
@@ -169,10 +171,11 @@ def main():
     doc_vectors = None
     titles = None
     sources = None
+    dataset_loaded = False
 
     while True:
         print("\n=== INFORMATION RETRIEVAL SYSTEM ===")
-        print("[1] Load & Index Dataset")
+        print("[1] Load & Index Dataset (refresh data baru)")
         print("[2] Search Query")
         print("[3] Exit")
         print("====================================")
@@ -181,14 +184,23 @@ def main():
 
         if choice == "1":
             ix, titles, contents, sources = load_and_index()
-            if ix is not None:
-                # juga simpan artefak vectorizer & doc_vectors sudah dilakukan di load_and_index
-                vectorizer, doc_vectors = load_artifacts()[1:3]
+            ix, vectorizer, doc_vectors = load_artifacts()
+            dataset_loaded = True
+
         elif choice == "2":
-            if vectorizer is None or doc_vectors is None:
-                ix, vectorizer, doc_vectors = load_artifacts()[0:3]
-            if ix is not None:
-                search_query(ix, vectorizer, doc_vectors, titles, sources)
+            if not dataset_loaded:
+                print("[INFO] Memuat artefak terakhir...")
+                ix, vectorizer, doc_vectors = load_artifacts()
+                if ix is None:
+                    print("[ERROR] Tidak ada data yang bisa digunakan. Jalankan menu [1] dulu.")
+                    continue
+                # Load judul & sumber dari index
+                titles = [f"Dokumen {i}" for i in range(doc_vectors.shape[0])]
+                sources = ["(sumber tidak diketahui)"] * doc_vectors.shape[0]
+                dataset_loaded = True
+
+            search_query(ix, vectorizer, doc_vectors, titles, sources)
+
         elif choice == "3":
             print("Terima kasih! Keluar dari sistem...")
             break
