@@ -1,4 +1,6 @@
-# Information Retrieval System (Proyek UTS)
+# Ujian Tengah Semester Praktikum Penelusuran Informasi
+
+# Information Retrieval System
 
 Proyek ini adalah **sistem pencarian berbasis teks** yang mengimplementasikan konsep **Information Retrieval (IR)** sederhana menggunakan **TF (Term Frequency)** dengan **CountVectorizer** dan **Cosine Similarity** untuk menghitung kesamaan antar dokumen. Proyek ini juga menggunakan **Whoosh** untuk indexing dan **Sastrawi** untuk stemming Bahasa Indonesia.
 
@@ -199,7 +201,5 @@ Sistem secara otomatis menghapus artefak lama dan membuat ulang jika file datase
 ```bash
 python -m nltk.downloader punkt stopwords
 ```
-
-- Sistem ini dibuat untuk **eksperimen akademik dan pembelajaran Information Retrieval**, bukan untuk skala produksi.
 
 ***
